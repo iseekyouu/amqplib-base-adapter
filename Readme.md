@@ -141,7 +141,7 @@ Do not catch errors in `handleMessage` only to log them: the message is then ack
 ## Retrying transient errors
 To keep a message that failed because of a transient error (e.g. a database is down), send it to a retry queue. RabbitMQ holds it there for a while and puts it back to the consumer queue.
 
-1. Pass `retryQueue: { ttlMs }` in the config. `run()` then creates the queue `<queue>.retry` with `x-message-ttl` = `ttlMs` and no consumers. `ttlMs` must be a positive number: otherwise the retry queue is not created and every `retryLater` call throws, the error is logged with type `amqp-hook-failed`. Optional `retryQueue.arguments` are merged over the default `{ 'x-queue-type': 'quorum' }`, e.g. `{ 'x-max-length': 100000 }`. `ttlMs` and the dead letter settings cannot be overridden by `arguments`.
+1. Pass `retryQueue: { ttlMs }` in the config. `run()` then creates the queue `<queue>.retry` with `x-message-ttl` = `ttlMs` and no consumers. If `ttlMs` is not set or is not a positive number, 30000 ms is used, and an invalid value is logged with type `amqp-invalid-config`. Optional `retryQueue.arguments` are merged over the default `{ 'x-queue-type': 'quorum' }`, e.g. `{ 'x-max-length': 100000 }`. `ttlMs` and the dead letter settings cannot be overridden by `arguments`.
 2. In `onMessageError`, call `await this.retryLater(message)` for transient errors. It publishes a copy of the message to `<queue>.retry` and increments the `x-retry-count` header.
 3. When the TTL expires, RabbitMQ dead-letters the message through the default exchange straight to `<queue>`, and the consumer gets it again.
 

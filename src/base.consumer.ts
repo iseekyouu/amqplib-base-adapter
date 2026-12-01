@@ -6,13 +6,15 @@ const DEFAULT_EXCHANGE = '';
 
 const RETRY_COUNT_HEADER = 'x-retry-count';
 
+const DEFAULT_RETRY_TTL_MS = 30_000;
+
 type Nack = {
   allUpTo: boolean,
   requeue: boolean,
 }
 
 type RetryQueue = {
-  ttlMs: number,
+  ttlMs?: number,
   arguments?: Record<string, unknown>,
 }
 
@@ -41,7 +43,7 @@ abstract class BaseConsumer extends Connector {
 
   private readonly prefetch: number;
 
-  private readonly retryQueue?: RetryQueue;
+  private readonly retryQueue?: RetryQueue & { ttlMs: number };
 
   public nack: Nack;
 
@@ -52,7 +54,18 @@ abstract class BaseConsumer extends Connector {
     this.exchangeType = config.exchangeType;
     this.routingKey = config.routingKey;
     this.prefetch = config.prefetch;
-    this.retryQueue = config.retryQueue;
+    if (config.retryQueue) {
+      const { ttlMs } = config.retryQueue;
+      const isValidTtl = typeof ttlMs === 'number' && ttlMs > 0;
+      if (ttlMs !== undefined && !isValidTtl) {
+        this.logger.error(`retryQueue.ttlMs must be a positive number, using ${DEFAULT_RETRY_TTL_MS} ms`, {
+          type: 'amqp-invalid-config',
+          queue: this.queue,
+          ttlMs,
+        });
+      }
+      this.retryQueue = { ...config.retryQueue, ttlMs: isValidTtl ? ttlMs : DEFAULT_RETRY_TTL_MS };
+    }
     this.nack = config.nack || {
       allUpTo: false,
       requeue: true,
@@ -80,7 +93,7 @@ abstract class BaseConsumer extends Connector {
         this.exchange,
         this.routingKey,
       ),
-      ...(this.retryQueue && this.isValidRetryQueue(this.retryQueue) ? [ch.assertQueue(this.retryQueueName, {
+      ...(this.retryQueue ? [ch.assertQueue(this.retryQueueName, {
         durable: true,
         messageTtl: this.retryQueue.ttlMs,
         deadLetterExchange: DEFAULT_EXCHANGE,
@@ -146,9 +159,6 @@ abstract class BaseConsumer extends Connector {
     if (!this.retryQueue || !this.channel) {
       throw new Error('retryLater() needs retryQueue in the consumer config');
     }
-    if (!this.isValidRetryQueue(this.retryQueue)) {
-      throw new Error('retryLater() needs a positive retryQueue.ttlMs in the consumer config');
-    }
 
     await this.channel.publish(DEFAULT_EXCHANGE, this.retryQueueName, message.content, {
       persistent: true,
@@ -162,10 +172,6 @@ abstract class BaseConsumer extends Connector {
 
   protected getRetryCount(message: ConsumeMessage): number {
     return Number(message.properties.headers?.[RETRY_COUNT_HEADER] ?? 0);
-  }
-
-  private isValidRetryQueue(retryQueue: RetryQueue): boolean {
-    return retryQueue.ttlMs > 0;
   }
 
   private get retryQueueName(): string {

@@ -182,6 +182,7 @@ test('does not throw when error hook fails', async () => {
 
   await assert.doesNotReject(consumer.onMessage(createMessage('{"id":1}')));
   assert.equal(consumer.nacks.length, 1);
+  assert.equal(consumer.hookErrors.length, 1);
 });
 
 test('does not nack after ack when success hook fails', async () => {
@@ -244,36 +245,25 @@ test('run merges retry queue arguments over the defaults', async () => {
 
 const invalidRetryQueues = [{}, { ttlMs: 0 }, { ttlMs: -1 }, { ttlMs: undefined }, { ttlMs: Number.NaN }];
 
-test('run does not assert retry queue without a positive ttlMs', async () => {
+test('run asserts retry queue with default 30 s ttl when ttlMs is missing or invalid', async () => {
   for (const retryQueue of invalidRetryQueues) {
     const consumer = new TestConsumer({ retryQueue: retryQueue as { ttlMs: number } });
 
     await consumer.run();
 
-    assert.deepEqual(consumer.assertedQueues.map(({ queue }) => queue), ['test.queue']);
+    const asserted = consumer.assertedQueues.find(({ queue }) => queue === 'test.queue.retry');
+    assert.equal(asserted?.options.messageTtl, 30000);
+    assert.equal(asserted?.options.deadLetterRoutingKey, 'test.queue');
   }
 });
 
-test('retryLater throws without a positive ttlMs and does not publish', async () => {
-  for (const retryQueue of invalidRetryQueues) {
-    const consumer = new TestConsumer({ retryQueue: retryQueue as { ttlMs: number } });
-
-    await assert.rejects(consumer.retry(createMessage('{"id":1}')), /positive retryQueue\.ttlMs/);
-    assert.equal(consumer.published.length, 0);
-  }
-});
-
-test('logs retryLater error from error hook on every failed message', async () => {
+test('retryLater publishes with default ttl config', async () => {
   const consumer = new TestConsumer({ retryQueue: { ttlMs: 0 } });
-  consumer.handler = async () => { throw new Error('db is down'); };
-  consumer.onMessageErrorImpl = (message) => consumer.retry(message);
 
-  await consumer.onMessage(createMessage('{"id":1}'));
-  await consumer.onMessage(createMessage('{"id":2}'));
+  await consumer.retry(createMessage('{"id":1}'));
 
-  assert.equal(consumer.hookErrors.length, 2);
-  assert.equal(consumer.nacks.length, 2);
-  assert.equal(consumer.published.length, 0);
+  assert.equal(consumer.published.length, 1);
+  assert.equal(consumer.published[0].routingKey, 'test.queue.retry');
 });
 
 test('run routes consumed messages to onMessage', async () => {
