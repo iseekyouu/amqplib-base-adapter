@@ -18,22 +18,16 @@ export const ConsumerExampleConfig: BaseConsumerConfig = {
     allUpTo: false,
     requeue: false,
   },
-  retryIntervalMs: 5000,
+  retryQueue: {
+    ttlMs: 30000,
+  },
 };
 
-const isDatabaseAvailable = async (): Promise<boolean> => true;
+const isTransientError = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
 
 class ConsumerExample extends BaseConsumer {
   async handleMessage(message: any) {
     this.logger.info({ message });
-  }
-
-  isRetryableError(error: unknown) {
-    return (error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
-  }
-
-  async isReady() {
-    return isDatabaseAvailable();
   }
 
   async onMessageSuccess(message: Message) {
@@ -41,6 +35,10 @@ class ConsumerExample extends BaseConsumer {
   }
 
   async onMessageError(message: Message, error: unknown) {
+    if (isTransientError(error)) {
+      await this.retryLater(message);
+      return;
+    }
     this.logger.error('[ConsumerExample] message rejected', { deliveryTag: message.fields.deliveryTag, error });
   }
 

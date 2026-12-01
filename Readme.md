@@ -37,14 +37,17 @@ const ExampleConfig = {
 | Method | Required | Default | Override to |
 | --- | --- | --- | --- |
 | `handleMessage(content, message)` | yes | — | process a message |
-| `isRetryableError(error, attempt)` | no | `false` | mark transient errors (e.g. database is down) as retryable, see [Retrying transient errors](#retrying-transient-errors) |
-| `isReady()` | no | `true` | report whether a dependency (e.g. database) is available, checked before every attempt |
 | `onMessageSuccess(message)` | no | does nothing | run code after a message is acked |
-| `onMessageError(message, error)` | no | does nothing | run code after a message is nacked |
+| `onMessageError(message, error)` | no | does nothing | run code after a message is nacked, e.g. call `retryLater(message)`, see [Retrying transient errors](#retrying-transient-errors) |
 
-The pause between readiness checks and between attempts is set with `retryIntervalMs` in `BaseConsumerConfig` (1000 ms by default).
+Helpers to call from your code:
 
-To shut a consumer down, call `await consumer.stop()`: it stops messages that are waiting or being retried (they are neither acked nor nacked, the broker requeues them) and closes the channel and the connection.
+| Method | Does |
+| --- | --- |
+| `retryLater(message)` | publishes a copy of the message to the retry queue, needs `retryQueue` in the config |
+| `getRetryCount(message)` | returns how many times the message was sent to the retry queue, `0` for a new message |
+
+To shut a consumer down, call `await consumer.stop()`: it closes the channel and the connection, and the broker requeues unacknowledged messages.
 
 ### Producer (`BaseProducer`)
 | Method | Required | Default | Override to |
@@ -67,15 +70,14 @@ The connection manager reconnects by itself, so overriding the connection events
 ```typescript
 import { BaseConsumer, BaseConsumerConfig, Message } from 'amqplib-base-adapter';
 
-const isDatabaseAvailable = async (): Promise<boolean> => true;
-
 const ConsumerExampleConfig: BaseConsumerConfig = {
   queue: 'example.queue',
   exchange: 'example_exchange',
   exchangeType: 'topic',
   routingKey: 'example_route',
   prefetch: 1,
-  retryIntervalMs: 5000,
+  nack: { allUpTo: false, requeue: false },
+  retryQueue: { ttlMs: 30000 },
   rmq: {
     host: env.RMQ_CLUSTER_ADDRESS,
     password: env.RMQ_CLUSTER_PASSWORD,
@@ -90,19 +92,15 @@ class ConsumerExample extends BaseConsumer {
     this.logger.info({ message });
   }
 
-  isRetryableError(error: unknown) {
-    return (error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
-  }
-
-  async isReady() {
-    return isDatabaseAvailable();
-  }
-
   async onMessageSuccess(message: Message) {
     this.logger.info('[ConsumerExample] message processed', { deliveryTag: message.fields.deliveryTag });
   }
 
   async onMessageError(message: Message, error: unknown) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED') {
+      await this.retryLater(message);
+      return;
+    }
     this.logger.error('[ConsumerExample] message rejected', { deliveryTag: message.fields.deliveryTag, error });
   }
 
@@ -141,36 +139,40 @@ The default `nack` config is `{ allUpTo: false, requeue: true }`: a failed messa
 Do not catch errors in `handleMessage` only to log them: the message is then acked and lost. The consumer already logs every failed message. Catch a specific error only when you deliberately want to ack and skip the message, and rethrow everything else.
 
 ## Retrying transient errors
-To keep a message while a dependency (e.g. a database) is down, override two methods:
-- `isRetryableError(error, attempt)` returns `true` for transient errors. Such a message is neither acked nor nacked: the consumer waits and calls `handleMessage` again. `attempt` is the number of the failed attempt, starting from 1. Return `false` after some number of attempts to stop retrying: the message is then nacked with the `nack` config.
-- `isReady()` returns `true` when the dependency is available. Before every attempt, including the first one, the consumer checks it every `retryIntervalMs` until it returns `true`. If `isReady()` throws, the error is logged and the consumer keeps waiting.
+To keep a message that failed because of a transient error (e.g. a database is down), send it to a retry queue. RabbitMQ holds it there for a while and puts it back to the consumer queue.
+
+1. Pass `retryQueue: { ttlMs }` in the config. `run()` then creates the queue `<queue>.retry` with `x-message-ttl` = `ttlMs` and no consumers.
+2. In `onMessageError`, call `await this.retryLater(message)` for transient errors. It publishes a copy of the message to `<queue>.retry` and increments the `x-retry-count` header.
+3. When the TTL expires, RabbitMQ dead-letters the message through the default exchange straight to `<queue>`, and the consumer gets it again.
 
 ```typescript
 class ConsumerExample extends BaseConsumer {
-  isRetryableError(error: unknown) {
-    return error instanceof MongoNetworkError;
-  }
-
-  async isReady() {
-    return mongoose.connection.readyState === 1;
-  }
-
   async handleMessage(message: any) {
     await Model.create(message);
   }
+
+  async onMessageError(message: Message, error: unknown) {
+    if (error instanceof MongoNetworkError && this.getRetryCount(message) < 100) {
+      await this.retryLater(message);
+    }
+  }
 }
+
+const consumer = new ConsumerExample({
+  ...config,
+  nack: { allUpTo: false, requeue: false },
+  retryQueue: { ttlMs: 30000 },
+});
 ```
 
-There is no retry limit by default: a message is retried until it succeeds or `isRetryableError` returns `false`. Keep `isRetryableError` narrow. If it also matches permanent errors (e.g. a base class that covers both network errors and duplicate key errors), one message blocks the queue forever.
-
-Every retry is logged with type `amqp-message-retry` and the attempt number: the first one, then at most once a minute per message.
-
 Notes:
-- Use `prefetch: 1`. Any non-zero `prefetch` value means 1, and `prefetch: 0` means no limit: the broker then delivers the whole queue to the consumer, and every message polls `isReady()` while it waits.
-- RabbitMQ closes the channel when a message stays unacknowledged longer than `consumer_timeout` (30 minutes by default). The consumer reconnects and the message is redelivered with `x-delivery-count` increased by 1. Quorum queues have a `delivery-limit` (20 by default on RabbitMQ 4.x), after which the message is dropped or dead-lettered. So an outage longer than about `delivery-limit` × `consumer_timeout` can lose the message. Raise `consumer_timeout` or `delivery-limit`, or configure a dead letter exchange, if outages can last that long.
-- If the process is killed while waiting, the message stays unacknowledged and the broker redelivers it.
-- If the channel reconnects while waiting, the broker has already requeued the message, so the consumer stops waiting and drops this delivery without ack or nack.
-- `retryIntervalMs` in the config (1000 ms by default) is the pause between readiness checks and between attempts.
+- The message comes back through the default exchange by queue name, not through the original exchange. Other queues bound to the same exchange and routing key do not get it again.
+- Use `nack: { requeue: false }` with retries. With `requeue: true` the message is both requeued and copied to the retry queue, and is processed twice.
+- The original message is nacked before `onMessageError` runs. If `retryLater` fails (e.g. RabbitMQ is unavailable) or the process dies in between, the message is lost. The error of `retryLater` is logged with type `amqp-hook-failed`.
+- There is no retry limit by default. Limit it with `getRetryCount(message)`.
+- Make `handleMessage` idempotent: a retried message is processed again from the start.
+- The order of messages is not kept: a retried message comes back after the ones published later.
+- `ttlMs` is fixed when the retry queue is created. To change it, delete `<queue>.retry` first, otherwise `run()` fails with `PRECONDITION_FAILED`.
 - Errors thrown by `onMessageSuccess` and `onMessageError` are logged and do not affect ack/nack.
 
 ## Producer
