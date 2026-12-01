@@ -59,6 +59,8 @@ class TestConsumer extends BaseConsumer {
 
   closed: string[] = [];
 
+  hookErrors: unknown[] = [];
+
   consumeCallback: ((message: ConsumeMessage | null) => void) | null = null;
 
   private readonly rawChannel = {
@@ -73,7 +75,14 @@ class TestConsumer extends BaseConsumer {
 
   constructor(overrides: Partial<BaseConsumerConfig> = {}) {
     super({ ...config, ...overrides });
-    this.logger = silentLogger;
+    this.logger = {
+      ...silentLogger,
+      error: (error: unknown, meta?: { type?: string }) => {
+        if (meta?.type === 'amqp-hook-failed') {
+          this.hookErrors.push(error);
+        }
+      },
+    } as unknown as Logger;
     this.channel = {
       close: async () => { this.closed.push('channel'); },
       ack: (message: ConsumeMessage) => { this.acks.push(message); },
@@ -218,6 +227,53 @@ test('run asserts retry queue that dead-letters back to the consumer queue', asy
     deadLetterRoutingKey: 'test.queue',
     arguments: { 'x-queue-type': 'quorum' },
   });
+});
+
+test('run merges retry queue arguments over the defaults', async () => {
+  const consumer = new TestConsumer({
+    retryQueue: { ttlMs: 30000, arguments: { 'x-queue-type': 'classic', 'x-max-length': 1000 } },
+  });
+
+  await consumer.run();
+
+  const retryQueue = consumer.assertedQueues.find(({ queue }) => queue === 'test.queue.retry');
+  assert.deepEqual(retryQueue?.options.arguments, { 'x-queue-type': 'classic', 'x-max-length': 1000 });
+  assert.equal(retryQueue?.options.messageTtl, 30000);
+  assert.equal(retryQueue?.options.deadLetterRoutingKey, 'test.queue');
+});
+
+const invalidRetryQueues = [{}, { ttlMs: 0 }, { ttlMs: -1 }, { ttlMs: undefined }, { ttlMs: Number.NaN }];
+
+test('run does not assert retry queue without a positive ttlMs', async () => {
+  for (const retryQueue of invalidRetryQueues) {
+    const consumer = new TestConsumer({ retryQueue: retryQueue as { ttlMs: number } });
+
+    await consumer.run();
+
+    assert.deepEqual(consumer.assertedQueues.map(({ queue }) => queue), ['test.queue']);
+  }
+});
+
+test('retryLater throws without a positive ttlMs and does not publish', async () => {
+  for (const retryQueue of invalidRetryQueues) {
+    const consumer = new TestConsumer({ retryQueue: retryQueue as { ttlMs: number } });
+
+    await assert.rejects(consumer.retry(createMessage('{"id":1}')), /positive retryQueue\.ttlMs/);
+    assert.equal(consumer.published.length, 0);
+  }
+});
+
+test('logs retryLater error from error hook on every failed message', async () => {
+  const consumer = new TestConsumer({ retryQueue: { ttlMs: 0 } });
+  consumer.handler = async () => { throw new Error('db is down'); };
+  consumer.onMessageErrorImpl = (message) => consumer.retry(message);
+
+  await consumer.onMessage(createMessage('{"id":1}'));
+  await consumer.onMessage(createMessage('{"id":2}'));
+
+  assert.equal(consumer.hookErrors.length, 2);
+  assert.equal(consumer.nacks.length, 2);
+  assert.equal(consumer.published.length, 0);
 });
 
 test('run routes consumed messages to onMessage', async () => {

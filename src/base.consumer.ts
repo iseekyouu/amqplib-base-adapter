@@ -13,7 +13,12 @@ type Nack = {
 
 type RetryQueue = {
   ttlMs: number,
+  arguments?: Record<string, unknown>,
 }
+
+const DEFAULT_RETRY_QUEUE_ARGUMENTS = {
+  'x-queue-type': 'quorum',
+};
 
 interface BaseConsumerConfig extends ConnectorConfig {
   queue: string,
@@ -75,13 +80,14 @@ abstract class BaseConsumer extends Connector {
         this.exchange,
         this.routingKey,
       ),
-      ...(this.retryQueue ? [ch.assertQueue(this.retryQueueName, {
+      ...(this.retryQueue && this.isValidRetryQueue(this.retryQueue) ? [ch.assertQueue(this.retryQueueName, {
         durable: true,
         messageTtl: this.retryQueue.ttlMs,
         deadLetterExchange: DEFAULT_EXCHANGE,
         deadLetterRoutingKey: this.queue,
         arguments: {
-          'x-queue-type': 'quorum',
+          ...DEFAULT_RETRY_QUEUE_ARGUMENTS,
+          ...this.retryQueue.arguments,
         },
       })] : []),
       ch.consume(
@@ -140,6 +146,9 @@ abstract class BaseConsumer extends Connector {
     if (!this.retryQueue || !this.channel) {
       throw new Error('retryLater() needs retryQueue in the consumer config');
     }
+    if (!this.isValidRetryQueue(this.retryQueue)) {
+      throw new Error('retryLater() needs a positive retryQueue.ttlMs in the consumer config');
+    }
 
     await this.channel.publish(DEFAULT_EXCHANGE, this.retryQueueName, message.content, {
       persistent: true,
@@ -153,6 +162,10 @@ abstract class BaseConsumer extends Connector {
 
   protected getRetryCount(message: ConsumeMessage): number {
     return Number(message.properties.headers?.[RETRY_COUNT_HEADER] ?? 0);
+  }
+
+  private isValidRetryQueue(retryQueue: RetryQueue): boolean {
+    return retryQueue.ttlMs > 0;
   }
 
   private get retryQueueName(): string {
