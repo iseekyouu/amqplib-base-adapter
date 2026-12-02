@@ -160,6 +160,14 @@ abstract class BaseConsumer extends Connector {
       throw new Error('retryLater() needs retryQueue in the consumer config');
     }
 
+    if (this.nack.requeue) {
+      this.logger.error('retryLater() skipped: nack.requeue is true, the message is already requeued', {
+        type: 'amqp-retry-skipped',
+        queue: this.queue,
+      });
+      return;
+    }
+
     await this.channel.publish(DEFAULT_EXCHANGE, this.retryQueueName, message.content, {
       persistent: true,
       contentType: message.properties.contentType,
