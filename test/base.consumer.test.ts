@@ -343,6 +343,19 @@ test('retryLater does not publish and logs an error when nack.requeue is true', 
   assert.equal(consumer.hookErrors.length, 0);
 });
 
+test('retryLater from handleMessage publishes even with requeue: true', async () => {
+  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
+  const message = createMessage('{"id":1}');
+  consumer.handler = async () => { await consumer.retry(message); };
+
+  await consumer.onMessage(message);
+
+  assert.deepEqual(consumer.acks, [message]);
+  assert.equal(consumer.nacks.length, 0);
+  assert.equal(consumer.published.length, 1);
+  assert.equal(consumer.skippedRetries.length, 0);
+});
+
 test('error hook can retry a failed message', async () => {
   const consumer = new TestConsumer(retryConfig);
   consumer.handler = async () => { throw new Error('db is down'); };

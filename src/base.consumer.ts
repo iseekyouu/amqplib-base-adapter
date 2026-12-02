@@ -45,6 +45,9 @@ abstract class BaseConsumer extends Connector {
 
   private readonly retryQueue?: RetryQueue & { ttlMs: number };
 
+  // Messages that nack has already put back to the queue while onMessageError runs.
+  private readonly requeuedMessages = new WeakSet<ConsumeMessage>();
+
   public nack: Nack;
 
   constructor(config: BaseConsumerConfig) {
@@ -141,8 +144,12 @@ abstract class BaseConsumer extends Connector {
         content: message.content.toString(),
       });
 
+      if (this.nack.requeue) {
+        this.requeuedMessages.add(message);
+      }
       this.channel.nack(message, this.nack.allUpTo, this.nack.requeue);
       await this.runHook('onMessageError', () => this.onMessageError(message, err));
+      this.requeuedMessages.delete(message);
       return;
     }
 
@@ -160,8 +167,8 @@ abstract class BaseConsumer extends Connector {
       throw new Error('retryLater() needs retryQueue in the consumer config');
     }
 
-    if (this.nack.requeue) {
-      this.logger.error('retryLater() skipped: nack.requeue is true, the message is already requeued', {
+    if (this.requeuedMessages.has(message)) {
+      this.logger.error('retryLater() skipped: the message is already requeued by nack', {
         type: 'amqp-retry-skipped',
         queue: this.queue,
       });
