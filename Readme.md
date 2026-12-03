@@ -1,6 +1,8 @@
 # Overview
 Base adapter for [amqplib](https://www.npmjs.com/package/amqplib)
 
+NPM (https://www.npmjs.com/package/amqplib-base-adapter)
+
 With all connection logic and logs!
 
 As logger it uses winston.
