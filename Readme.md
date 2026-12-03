@@ -44,7 +44,7 @@ Helpers to call from your code:
 
 | Method | Does |
 | --- | --- |
-| `retryLater(message)` | publishes a copy of the message to the retry queue, needs `retryQueue` in the config |
+| `retryLater(message)` | publishes a copy of the message to the retry queue, needs `retryQueue` in the config; from `onMessageError` it also needs `nack.requeue: false` |
 | `getRetryCount(message)` | returns how many times the message was sent to the retry queue, `0` for a new message |
 
 To shut a consumer down, call `await consumer.stop()`: it closes the channel and the connection, and the broker requeues unacknowledged messages.
@@ -167,8 +167,9 @@ const consumer = new ConsumerExample({
 
 Notes:
 - The message comes back through the default exchange by queue name, not through the original exchange. Other queues bound to the same exchange and routing key do not get it again.
-- Use `nack: { requeue: false }` with retries. With `requeue: true` the message is both requeued and copied to the retry queue, and is processed twice.
-- The original message is nacked before `onMessageError` runs. If `retryLater` fails (e.g. RabbitMQ is unavailable) or the process dies in between, the message is lost. The error of `retryLater` is logged with type `amqp-hook-failed`.
+- Use `nack: { requeue: false }` with retries. With `requeue: true` the message is already back in the queue when `onMessageError` runs, so `retryLater` does not publish a copy and logs an error with type `amqp-retry-skipped`. The message is redelivered immediately, without a delay and without the `x-retry-count` header.
+- `retryLater` can also be called from `handleMessage` with any `nack` config: the message is acked after `handleMessage` returns. Do not throw after `retryLater` there, otherwise the message is also nacked and, with `requeue: true`, processed twice.
+- The original message is nacked before `onMessageError` runs. If the copy does not reach the retry queue (e.g. the process stops before it is sent), the message is lost. The error of `retryLater` is logged with type `amqp-hook-failed`.
 - There is no retry limit by default. Limit it with `getRetryCount(message)`.
 - Make `handleMessage` idempotent: a retried message is processed again from the start.
 - The order of messages is not kept: a retried message comes back after the ones published later.

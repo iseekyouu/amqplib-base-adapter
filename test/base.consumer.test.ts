@@ -19,6 +19,11 @@ const config: BaseConsumerConfig = {
   },
 };
 
+const retryConfig: Partial<BaseConsumerConfig> = {
+  retryQueue: { ttlMs: 30000 },
+  nack: { allUpTo: false, requeue: false },
+};
+
 const silentLogger = {
   debug: () => undefined,
   info: () => undefined,
@@ -61,6 +66,8 @@ class TestConsumer extends BaseConsumer {
 
   hookErrors: unknown[] = [];
 
+  skippedRetries: unknown[] = [];
+
   consumeCallback: ((message: ConsumeMessage | null) => void) | null = null;
 
   private readonly rawChannel = {
@@ -80,6 +87,9 @@ class TestConsumer extends BaseConsumer {
       error: (error: unknown, meta?: { type?: string }) => {
         if (meta?.type === 'amqp-hook-failed') {
           this.hookErrors.push(error);
+        }
+        if (meta?.type === 'amqp-retry-skipped') {
+          this.skippedRetries.push(error);
         }
       },
     } as unknown as Logger;
@@ -258,7 +268,7 @@ test('run asserts retry queue with default 30 s ttl when ttlMs is missing or inv
 });
 
 test('retryLater publishes with default ttl config', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 0 } });
+  const consumer = new TestConsumer({ ...retryConfig, retryQueue: { ttlMs: 0 } });
 
   await consumer.retry(createMessage('{"id":1}'));
 
@@ -279,7 +289,7 @@ test('run routes consumed messages to onMessage', async () => {
 });
 
 test('retryLater publishes message to retry queue through default exchange', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
+  const consumer = new TestConsumer(retryConfig);
   const message = createMessage('{"id":1}', { traceId: 'abc' });
 
   await consumer.retry(message);
@@ -297,7 +307,7 @@ test('retryLater publishes message to retry queue through default exchange', asy
 });
 
 test('retryLater increments retry count header', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
+  const consumer = new TestConsumer(retryConfig);
   const message = createMessage('{"id":1}', { 'x-retry-count': 2 });
 
   await consumer.retry(message);
@@ -319,8 +329,35 @@ test('retryLater throws without retryQueue in config', async () => {
   assert.equal(consumer.published.length, 0);
 });
 
+test('retryLater does not publish and logs an error when nack.requeue is true', async () => {
+  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
+  consumer.handler = async () => { throw new Error('db is down'); };
+  consumer.onMessageErrorImpl = (message) => consumer.retry(message);
+  const message = createMessage('{"id":1}');
+
+  await consumer.onMessage(message);
+
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
+  assert.equal(consumer.published.length, 0);
+  assert.equal(consumer.skippedRetries.length, 1);
+  assert.equal(consumer.hookErrors.length, 0);
+});
+
+test('retryLater from handleMessage publishes even with requeue: true', async () => {
+  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
+  const message = createMessage('{"id":1}');
+  consumer.handler = async () => { await consumer.retry(message); };
+
+  await consumer.onMessage(message);
+
+  assert.deepEqual(consumer.acks, [message]);
+  assert.equal(consumer.nacks.length, 0);
+  assert.equal(consumer.published.length, 1);
+  assert.equal(consumer.skippedRetries.length, 0);
+});
+
 test('error hook can retry a failed message', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 }, nack: { allUpTo: false, requeue: false } });
+  const consumer = new TestConsumer(retryConfig);
   consumer.handler = async () => { throw new Error('db is down'); };
   consumer.onMessageErrorImpl = (message) => consumer.retry(message);
   const message = createMessage('{"id":1}');
