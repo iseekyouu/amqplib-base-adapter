@@ -40,14 +40,8 @@ const ExampleConfig = {
 | --- | --- | --- | --- |
 | `handleMessage(content, message)` | yes | — | process a message |
 | `onMessageSuccess(message)` | no | does nothing | run code after a message is acked |
-| `onMessageError(message, error)` | no | does nothing | run code after a message is nacked, e.g. call `retryLater(message)`, see [Retrying transient errors](#retrying-transient-errors) |
-
-Helpers to call from your code:
-
-| Method | Does |
-| --- | --- |
-| `retryLater(message)` | publishes a copy of the message to the retry queue, needs `retryQueue` in the config; from `onMessageError` it also needs `nack.requeue: false` |
-| `getRetryCount(message)` | returns how many times the message was sent to the retry queue, `0` for a new message |
+| `shouldRequeue(message, error)` | no | returns `nack.requeue` | decide per failed message whether it goes back to the queue, see [Requeueing transient errors](#requeueing-transient-errors) |
+| `onMessageError(message, error)` | no | does nothing | run code after a message is nacked |
 
 To shut a consumer down, call `await consumer.stop()`: it closes the channel and the connection, and the broker requeues unacknowledged messages.
 
@@ -79,7 +73,6 @@ const ConsumerExampleConfig: BaseConsumerConfig = {
   routingKey: 'example_route',
   prefetch: 1,
   nack: { allUpTo: false, requeue: false },
-  retryQueue: { ttlMs: 30000 },
   rmq: {
     host: env.RMQ_CLUSTER_ADDRESS,
     password: env.RMQ_CLUSTER_PASSWORD,
@@ -98,11 +91,11 @@ class ConsumerExample extends BaseConsumer {
     this.logger.info('[ConsumerExample] message processed', { deliveryTag: message.fields.deliveryTag });
   }
 
+  shouldRequeue(message: Message, error: unknown) {
+    return (error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
+  }
+
   async onMessageError(message: Message, error: unknown) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED') {
-      await this.retryLater(message);
-      return;
-    }
     this.logger.error('[ConsumerExample] message rejected', { deliveryTag: message.fields.deliveryTag, error });
   }
 
@@ -133,19 +126,15 @@ void consumerExample.run();
 
 ## Ack and nack
 - `handleMessage` resolves: the message is acked, then `onMessageSuccess` is called.
-- `handleMessage` throws: the message is nacked with the `nack` config, then `onMessageError` is called.
+- `handleMessage` throws: the message is nacked with `nack.allUpTo` and the `requeue` that `shouldRequeue(message, error)` returns, then `onMessageError` is called. By default `shouldRequeue` returns `nack.requeue`.
 - The message body is not valid JSON: the message is nacked without calling `handleMessage`.
 
 The default `nack` config is `{ allUpTo: false, requeue: true }`: a failed message goes back to the queue and is redelivered immediately. Pass `requeue: false` to drop it, or to send it to a dead letter exchange if the queue has one.
 
 Do not catch errors in `handleMessage` only to log them: the message is then acked and lost. The consumer already logs every failed message. Catch a specific error only when you deliberately want to ack and skip the message, and rethrow everything else.
 
-## Retrying transient errors
-To keep a message that failed because of a transient error (e.g. a database is down), send it to a retry queue. RabbitMQ holds it there for a while and puts it back to the consumer queue.
-
-1. Pass `retryQueue: { ttlMs }` in the config. `run()` then creates the queue `<queue>.retry` with `x-message-ttl` = `ttlMs` and no consumers. If `ttlMs` is not set or is not a positive number, 30000 ms is used, and an invalid value is logged with type `amqp-invalid-config`. Optional `retryQueue.arguments` are merged over the default `{ 'x-queue-type': 'quorum' }`, e.g. `{ 'x-max-length': 100000 }`. `ttlMs` and the dead letter settings cannot be overridden by `arguments`.
-2. In `onMessageError`, call `await this.retryLater(message)` for transient errors. It publishes a copy of the message to `<queue>.retry` and increments the `x-retry-count` header.
-3. When the TTL expires, RabbitMQ dead-letters the message through the default exchange straight to `<queue>`, and the consumer gets it again.
+## Requeueing transient errors
+To keep a message that failed because of a transient error (e.g. a database is down), override `shouldRequeue` and return `true` for that error. The message is nacked with `requeue: true` and goes back to the queue. For other errors return `false`, or leave the default `nack.requeue`.
 
 ```typescript
 class ConsumerExample extends BaseConsumer {
@@ -153,29 +142,22 @@ class ConsumerExample extends BaseConsumer {
     await Model.create(message);
   }
 
-  async onMessageError(message: Message, error: unknown) {
-    if (error instanceof MongoNetworkError && this.getRetryCount(message) < 100) {
-      await this.retryLater(message);
-    }
+  shouldRequeue(message: Message, error: unknown) {
+    return error instanceof MongoNetworkError;
   }
 }
 
 const consumer = new ConsumerExample({
   ...config,
   nack: { allUpTo: false, requeue: false },
-  retryQueue: { ttlMs: 30000 },
 });
 ```
 
 Notes:
-- The message comes back through the default exchange by queue name, not through the original exchange. Other queues bound to the same exchange and routing key do not get it again.
-- Use `nack: { requeue: false }` with retries. With `requeue: true` the message is already back in the queue when `onMessageError` runs, so `retryLater` does not publish a copy and logs an error with type `amqp-retry-skipped`. The message is redelivered immediately, without a delay and without the `x-retry-count` header.
-- `retryLater` can also be called from `handleMessage` with any `nack` config: the message is acked after `handleMessage` returns. Do not throw after `retryLater` there, otherwise the message is also nacked and, with `requeue: true`, processed twice.
-- The original message is nacked before `onMessageError` runs. If the copy does not reach the retry queue (e.g. the process stops before it is sent), the message is lost. The error of `retryLater` is logged with type `amqp-hook-failed`.
-- There is no retry limit by default. Limit it with `getRetryCount(message)`.
-- Make `handleMessage` idempotent: a retried message is processed again from the start.
-- The order of messages is not kept: a retried message comes back after the ones published later.
-- `ttlMs` is fixed when the retry queue is created. To change it, delete `<queue>.retry` first, otherwise `run()` fails with `PRECONDITION_FAILED`.
+- The message is redelivered immediately, and with `prefetch` it comes back to the same consumer. Wait for the cause to go away before handling the redelivered message, otherwise the consumer spins in a loop.
+- A quorum queue counts redeliveries in the `x-delivery-count` header. RabbitMQ 4.x drops the message after the queue's `delivery-limit` (20 by default).
+- Make `handleMessage` idempotent: a requeued message is processed again from the start.
+- If `shouldRequeue` throws, the consumer logs the error with type `amqp-hook-failed` and nacks the message with `nack.requeue`; `onMessageError` still runs.
 - Errors thrown by `onMessageSuccess` and `onMessageError` are logged and do not affect ack/nack.
 
 ## Producer
@@ -280,8 +262,8 @@ Tests use the built-in `node:test` runner and do not need a running RabbitMQ.
 2. After the pull request is merged, tag the merge commit and push the tag:
    ```bash
    git switch master && git pull --ff-only
-   git tag v1.5.0
-   git push origin v1.5.0
+   git tag v1.6.0
+   git push origin v1.6.0
    ```
 3. The `Publish to npm` workflow checks that the tag matches `package.json`, cleans `dist`, runs the tests and publishes the package.
 

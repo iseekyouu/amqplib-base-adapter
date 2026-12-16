@@ -18,9 +18,6 @@ export const ConsumerExampleConfig: BaseConsumerConfig = {
     allUpTo: false,
     requeue: false,
   },
-  retryQueue: {
-    ttlMs: 30000,
-  },
 };
 
 const isTransientError = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
@@ -34,11 +31,11 @@ class ConsumerExample extends BaseConsumer {
     this.logger.info('[ConsumerExample] message processed', { deliveryTag: message.fields.deliveryTag });
   }
 
+  shouldRequeue(message: Message, error: unknown) {
+    return isTransientError(error);
+  }
+
   async onMessageError(message: Message, error: unknown) {
-    if (isTransientError(error)) {
-      await this.retryLater(message);
-      return;
-    }
     this.logger.error('[ConsumerExample] message rejected', { deliveryTag: message.fields.deliveryTag, error });
   }
 

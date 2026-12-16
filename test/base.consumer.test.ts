@@ -19,11 +19,6 @@ const config: BaseConsumerConfig = {
   },
 };
 
-const retryConfig: Partial<BaseConsumerConfig> = {
-  retryQueue: { ttlMs: 30000 },
-  nack: { allUpTo: false, requeue: false },
-};
-
 const silentLogger = {
   debug: () => undefined,
   info: () => undefined,
@@ -31,20 +26,16 @@ const silentLogger = {
   error: () => undefined,
 } as unknown as Logger;
 
-const createMessage = (content: string, headers?: Record<string, unknown>): ConsumeMessage => ({
+const createMessage = (content: string): ConsumeMessage => ({
   content: Buffer.from(content),
   fields: {},
-  properties: { contentType: 'application/json', headers },
+  properties: { contentType: 'application/json' },
 } as unknown as ConsumeMessage);
-
-type Published = { exchange: string, routingKey: string, content: Buffer, options: any };
 
 class TestConsumer extends BaseConsumer {
   acks: ConsumeMessage[] = [];
 
   nacks: { message: ConsumeMessage, allUpTo: boolean, requeue: boolean }[] = [];
-
-  published: Published[] = [];
 
   assertedQueues: { queue: string, options: any }[] = [];
 
@@ -60,13 +51,13 @@ class TestConsumer extends BaseConsumer {
 
   onMessageErrorImpl: (message: ConsumeMessage) => Promise<void> = async () => undefined;
 
+  shouldRequeueImpl: ((message: ConsumeMessage, error: unknown) => boolean) | null = null;
+
   prefetchCount: number | null = null;
 
   closed: string[] = [];
 
   hookErrors: unknown[] = [];
-
-  skippedRetries: unknown[] = [];
 
   consumeCallback: ((message: ConsumeMessage | null) => void) | null = null;
 
@@ -88,9 +79,6 @@ class TestConsumer extends BaseConsumer {
         if (meta?.type === 'amqp-hook-failed') {
           this.hookErrors.push(error);
         }
-        if (meta?.type === 'amqp-retry-skipped') {
-          this.skippedRetries.push(error);
-        }
       },
     } as unknown as Logger;
     this.channel = {
@@ -98,10 +86,6 @@ class TestConsumer extends BaseConsumer {
       ack: (message: ConsumeMessage) => { this.acks.push(message); },
       nack: (message: ConsumeMessage, allUpTo: boolean, requeue: boolean) => {
         this.nacks.push({ message, allUpTo, requeue });
-      },
-      publish: async (exchange: string, routingKey: string, content: Buffer, options: any) => {
-        this.published.push({ exchange, routingKey, content, options });
-        return true;
       },
       addSetup: async (setup: (ch: unknown) => Promise<unknown>) => {
         await setup(this.rawChannel);
@@ -130,13 +114,10 @@ class TestConsumer extends BaseConsumer {
     await this.onMessageErrorImpl(message);
   }
 
-  retry(message: ConsumeMessage) {
-    return this.retryLater(message);
+  shouldRequeue(message: ConsumeMessage, error: unknown): boolean {
+    return this.shouldRequeueImpl ? this.shouldRequeueImpl(message, error) : super.shouldRequeue(message, error);
   }
 
-  retryCount(message: ConsumeMessage) {
-    return this.getRetryCount(message);
-  }
 }
 
 test('acks message and runs success hook when handler succeeds', async () => {
@@ -172,6 +153,38 @@ test('nacks with configured nack options', async () => {
   await consumer.onMessage(message);
 
   assert.deepEqual(consumer.nacks, [{ message, allUpTo: true, requeue: false }]);
+});
+
+test('nacks with requeue chosen by shouldRequeue for the failed message', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
+  const error = new Error('db is down');
+  consumer.handler = async () => { throw error; };
+  const calls: { message: ConsumeMessage, error: unknown }[] = [];
+  consumer.shouldRequeueImpl = (failed, failure) => {
+    calls.push({ message: failed, error: failure });
+    return true;
+  };
+  const message = createMessage('{"id":1}');
+
+  await consumer.onMessage(message);
+
+  assert.deepEqual(calls, [{ message, error }]);
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
+  assert.deepEqual(consumer.errorHooks, [error]);
+});
+
+test('nacks once with configured requeue and runs error hook once when shouldRequeue throws', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
+  const error = new Error('bad message');
+  consumer.handler = async () => { throw error; };
+  consumer.shouldRequeueImpl = () => { throw new Error('hook failed'); };
+  const message = createMessage('{"id":1}');
+
+  await assert.doesNotReject(consumer.onMessage(message));
+
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: false }]);
+  assert.deepEqual(consumer.errorHooks, [error]);
+  assert.equal(consumer.hookErrors.length, 1);
 });
 
 test('nacks invalid JSON without calling handler', async () => {
@@ -225,57 +238,6 @@ test('run sets up channel with prefetch 1 and only the consumer queue', async ()
   assert.ok(consumer.consumeCallback);
 });
 
-test('run asserts retry queue that dead-letters back to the consumer queue', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
-
-  await consumer.run();
-
-  const retryQueue = consumer.assertedQueues.find(({ queue }) => queue === 'test.queue.retry');
-  assert.deepEqual(retryQueue?.options, {
-    durable: true,
-    messageTtl: 30000,
-    deadLetterExchange: '',
-    deadLetterRoutingKey: 'test.queue',
-    arguments: { 'x-queue-type': 'quorum' },
-  });
-});
-
-test('run merges retry queue arguments over the defaults', async () => {
-  const consumer = new TestConsumer({
-    retryQueue: { ttlMs: 30000, arguments: { 'x-queue-type': 'classic', 'x-max-length': 1000 } },
-  });
-
-  await consumer.run();
-
-  const retryQueue = consumer.assertedQueues.find(({ queue }) => queue === 'test.queue.retry');
-  assert.deepEqual(retryQueue?.options.arguments, { 'x-queue-type': 'classic', 'x-max-length': 1000 });
-  assert.equal(retryQueue?.options.messageTtl, 30000);
-  assert.equal(retryQueue?.options.deadLetterRoutingKey, 'test.queue');
-});
-
-const invalidRetryQueues = [{}, { ttlMs: 0 }, { ttlMs: -1 }, { ttlMs: undefined }, { ttlMs: Number.NaN }];
-
-test('run asserts retry queue with default 30 s ttl when ttlMs is missing or invalid', async () => {
-  for (const retryQueue of invalidRetryQueues) {
-    const consumer = new TestConsumer({ retryQueue: retryQueue as { ttlMs: number } });
-
-    await consumer.run();
-
-    const asserted = consumer.assertedQueues.find(({ queue }) => queue === 'test.queue.retry');
-    assert.equal(asserted?.options.messageTtl, 30000);
-    assert.equal(asserted?.options.deadLetterRoutingKey, 'test.queue');
-  }
-});
-
-test('retryLater publishes with default ttl config', async () => {
-  const consumer = new TestConsumer({ ...retryConfig, retryQueue: { ttlMs: 0 } });
-
-  await consumer.retry(createMessage('{"id":1}'));
-
-  assert.equal(consumer.published.length, 1);
-  assert.equal(consumer.published[0].routingKey, 'test.queue.retry');
-});
-
 test('run routes consumed messages to onMessage', async () => {
   const consumer = new TestConsumer();
   await consumer.run();
@@ -286,87 +248,6 @@ test('run routes consumed messages to onMessage', async () => {
 
   assert.equal(consumer.handled, 1);
   assert.deepEqual(consumer.acks, [message]);
-});
-
-test('retryLater publishes message to retry queue through default exchange', async () => {
-  const consumer = new TestConsumer(retryConfig);
-  const message = createMessage('{"id":1}', { traceId: 'abc' });
-
-  await consumer.retry(message);
-
-  assert.equal(consumer.published.length, 1);
-  const [published] = consumer.published;
-  assert.equal(published.exchange, '');
-  assert.equal(published.routingKey, 'test.queue.retry');
-  assert.equal(published.content, message.content);
-  assert.deepEqual(published.options, {
-    persistent: true,
-    contentType: 'application/json',
-    headers: { traceId: 'abc', 'x-retry-count': 1 },
-  });
-});
-
-test('retryLater increments retry count header', async () => {
-  const consumer = new TestConsumer(retryConfig);
-  const message = createMessage('{"id":1}', { 'x-retry-count': 2 });
-
-  await consumer.retry(message);
-
-  assert.equal(consumer.published[0].options.headers['x-retry-count'], 3);
-});
-
-test('getRetryCount returns 0 for a message that was not retried', () => {
-  const consumer = new TestConsumer();
-
-  assert.equal(consumer.retryCount(createMessage('{"id":1}')), 0);
-  assert.equal(consumer.retryCount(createMessage('{"id":1}', { 'x-retry-count': 4 })), 4);
-});
-
-test('retryLater throws without retryQueue in config', async () => {
-  const consumer = new TestConsumer();
-
-  await assert.rejects(consumer.retry(createMessage('{"id":1}')), /retryQueue/);
-  assert.equal(consumer.published.length, 0);
-});
-
-test('retryLater does not publish and logs an error when nack.requeue is true', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
-  consumer.handler = async () => { throw new Error('db is down'); };
-  consumer.onMessageErrorImpl = (message) => consumer.retry(message);
-  const message = createMessage('{"id":1}');
-
-  await consumer.onMessage(message);
-
-  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
-  assert.equal(consumer.published.length, 0);
-  assert.equal(consumer.skippedRetries.length, 1);
-  assert.equal(consumer.hookErrors.length, 0);
-});
-
-test('retryLater from handleMessage publishes even with requeue: true', async () => {
-  const consumer = new TestConsumer({ retryQueue: { ttlMs: 30000 } });
-  const message = createMessage('{"id":1}');
-  consumer.handler = async () => { await consumer.retry(message); };
-
-  await consumer.onMessage(message);
-
-  assert.deepEqual(consumer.acks, [message]);
-  assert.equal(consumer.nacks.length, 0);
-  assert.equal(consumer.published.length, 1);
-  assert.equal(consumer.skippedRetries.length, 0);
-});
-
-test('error hook can retry a failed message', async () => {
-  const consumer = new TestConsumer(retryConfig);
-  consumer.handler = async () => { throw new Error('db is down'); };
-  consumer.onMessageErrorImpl = (message) => consumer.retry(message);
-  const message = createMessage('{"id":1}');
-
-  await consumer.onMessage(message);
-
-  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: false }]);
-  assert.equal(consumer.published.length, 1);
-  assert.equal(consumer.published[0].routingKey, 'test.queue.retry');
 });
 
 test('stop closes channel and connection', async () => {
