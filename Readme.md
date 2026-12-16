@@ -155,7 +155,7 @@ Notes:
 - The message is redelivered immediately, and with `prefetch` it comes back to the same consumer. Wait for the cause to go away before handling the redelivered message, otherwise the consumer spins in a loop.
 - A quorum queue counts redeliveries in the `x-delivery-count` header. RabbitMQ 4.x drops the message after the queue's `delivery-limit` (20 by default).
 - Make `handleMessage` idempotent: a requeued message is processed again from the start.
-- `shouldRequeue` must not throw: it runs in the error handler, and the message stays unacknowledged until the channel closes.
+- If `shouldRequeue` throws, the consumer logs the error with type `amqp-hook-failed` and nacks the message with `nack.requeue`; `onMessageError` still runs.
 - Errors thrown by `onMessageSuccess` and `onMessageError` are logged and do not affect ack/nack.
 
 ## Producer

@@ -105,7 +105,7 @@ abstract class BaseConsumer extends Connector {
         content: message.content.toString(),
       });
 
-      this.channel.nack(message, this.nack.allUpTo, this.shouldRequeue(message, err));
+      this.channel.nack(message, this.nack.allUpTo, this.resolveRequeue(message, err));
       await this.runHook('onMessageError', () => this.onMessageError(message, err));
       return;
     }
@@ -117,6 +117,20 @@ abstract class BaseConsumer extends Connector {
   async stop(): Promise<void> {
     await this.channel?.close();
     await this.connection?.close();
+  }
+
+  private resolveRequeue(message: ConsumeMessage, error: unknown): boolean {
+    try {
+      return this.shouldRequeue(message, error);
+    } catch (hookError: any) {
+      this.logger.error(hookError, {
+        type: 'amqp-hook-failed',
+        hook: 'shouldRequeue',
+        queue: this.queue,
+      });
+
+      return this.nack.requeue;
+    }
   }
 
   private async runHook(name: string, hook: () => Promise<void>): Promise<void> {

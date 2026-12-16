@@ -173,6 +173,20 @@ test('nacks with requeue chosen by shouldRequeue for the failed message', async 
   assert.deepEqual(consumer.errorHooks, [error]);
 });
 
+test('nacks once with configured requeue and runs error hook once when shouldRequeue throws', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
+  const error = new Error('bad message');
+  consumer.handler = async () => { throw error; };
+  consumer.shouldRequeueImpl = () => { throw new Error('hook failed'); };
+  const message = createMessage('{"id":1}');
+
+  await assert.doesNotReject(consumer.onMessage(message));
+
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: false }]);
+  assert.deepEqual(consumer.errorHooks, [error]);
+  assert.equal(consumer.hookErrors.length, 1);
+});
+
 test('nacks invalid JSON without calling handler', async () => {
   const consumer = new TestConsumer();
   const message = createMessage('not json');
