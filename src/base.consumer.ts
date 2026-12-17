@@ -137,7 +137,7 @@ abstract class BaseConsumer extends Connector {
         content: message.content.toString(),
       });
 
-      if (this.resolveRequeue(message, err) || this.nack.requeue) {
+      if (this.resolveRequeue(message, err)) {
         this.channel.nack(message, this.nack.allUpTo, true);
       } else {
         this.channel.ack(message);

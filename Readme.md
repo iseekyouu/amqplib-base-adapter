@@ -126,8 +126,8 @@ void consumerExample.run();
 
 ## Ack and nack
 - `handleMessage` resolves: the message is acked, then `onMessageSuccess` is called.
-- `handleMessage` throws and `nack.requeue` is `true` or `shouldRequeue(message, error)` returns `true`: the message is nacked with `nack.allUpTo` and `requeue: true`, then `onMessageError` is called.
-- `handleMessage` throws, `nack.requeue` is `false` and `shouldRequeue` returns `false`: the message is acked and dropped, then `onMessageError` is called. By default `shouldRequeue` returns `nack.requeue`.
+- `handleMessage` throws and `shouldRequeue(message, error)` returns `true`: the message is nacked with `nack.allUpTo` and `requeue: true`, then `onMessageError` is called.
+- `handleMessage` throws and `shouldRequeue` returns `false`: the message is acked and dropped, then `onMessageError` is called. By default `shouldRequeue` returns `nack.requeue`.
 - The message body is not valid JSON: the message is handled as a failed one without calling `handleMessage`.
 
 The default `nack` config is `{ allUpTo: false, requeue: true }`: a failed message goes back to the queue and is redelivered immediately. Pass `requeue: false` to drop failed messages.
@@ -137,7 +137,7 @@ A dropped message is acked, not nacked with `requeue: false`, so it never reache
 Do not catch errors in `handleMessage` only to log them: the message is then acked and lost. The consumer already logs every failed message. Catch a specific error only when you deliberately want to ack and skip the message, and rethrow everything else.
 
 ## Requeueing transient errors
-To keep a message that failed because of a transient error (e.g. a database is down), set `nack.requeue: false`, override `shouldRequeue` and return `true` for that error. The message is nacked with `requeue: true` and goes back to the queue. Other failed messages are acked and dropped. With `nack.requeue: true` every failed message is requeued, whatever `shouldRequeue` returns.
+To keep a message that failed because of a transient error (e.g. a database is down), set `nack.requeue: false`, override `shouldRequeue` and return `true` for that error. The message is nacked with `requeue: true` and goes back to the queue. Other failed messages are acked and dropped. By default `shouldRequeue` returns `nack.requeue`, so with `nack.requeue: true` and no override every failed message is requeued.
 
 ```typescript
 class ConsumerExample extends BaseConsumer {

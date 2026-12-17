@@ -175,18 +175,6 @@ test('acks and runs error hook when requeue is off', async () => {
   assert.deepEqual(consumer.errorHooks, [error]);
 });
 
-test('nacks with requeue when nack.requeue is on even if shouldRequeue returns false', async () => {
-  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: true } });
-  consumer.handler = async () => { throw new Error('bad message'); };
-  consumer.shouldRequeueImpl = () => false;
-  const message = createMessage('{"id":1}');
-
-  await consumer.onMessage(message);
-
-  assert.equal(consumer.acks.length, 0);
-  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
-});
-
 test('nacks with requeue chosen by shouldRequeue for the failed message', async () => {
   const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
   const error = new Error('db is down');
