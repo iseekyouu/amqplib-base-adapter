@@ -41,7 +41,7 @@ const ExampleConfig = {
 | `handleMessage(content, message)` | yes | — | process a message |
 | `onMessageSuccess(message)` | no | does nothing | run code after a message is acked |
 | `shouldRequeue(message, error)` | no | returns `nack.requeue` | decide per failed message whether it goes back to the queue, see [Requeueing transient errors](#requeueing-transient-errors) |
-| `onMessageError(message, error)` | no | does nothing | run code after a message is nacked |
+| `onMessageError(message, error)` | no | does nothing | run code after a failed message is nacked or acked |
 
 To shut a consumer down, call `await consumer.stop()`: it closes the channel and the connection, and the broker requeues unacknowledged messages.
 
@@ -126,15 +126,18 @@ void consumerExample.run();
 
 ## Ack and nack
 - `handleMessage` resolves: the message is acked, then `onMessageSuccess` is called.
-- `handleMessage` throws: the message is nacked with `nack.allUpTo` and the `requeue` that `shouldRequeue(message, error)` returns, then `onMessageError` is called. By default `shouldRequeue` returns `nack.requeue`.
-- The message body is not valid JSON: the message is nacked without calling `handleMessage`.
+- `handleMessage` throws and `shouldRequeue(message, error)` returns `true`: the message is nacked with `nack.allUpTo` and `requeue: true`, then `onMessageError` is called.
+- `handleMessage` throws and `shouldRequeue` returns `false`: the message is acked and dropped, then `onMessageError` is called. By default `shouldRequeue` returns `nack.requeue`.
+- The message body is not valid JSON: the message is handled as a failed one without calling `handleMessage`.
 
-The default `nack` config is `{ allUpTo: false, requeue: true }`: a failed message goes back to the queue and is redelivered immediately. Pass `requeue: false` to drop it, or to send it to a dead letter exchange if the queue has one.
+The default `nack` config is `{ allUpTo: false, requeue: true }`: a failed message goes back to the queue and is redelivered immediately. Pass `requeue: false` to drop failed messages.
+
+A dropped message is acked, not nacked with `requeue: false`, so it never reaches the queue's dead letter exchange. The dead letter exchange gets only messages that exceed the quorum queue's `delivery-limit`, see [Requeueing transient errors](#requeueing-transient-errors).
 
 Do not catch errors in `handleMessage` only to log them: the message is then acked and lost. The consumer already logs every failed message. Catch a specific error only when you deliberately want to ack and skip the message, and rethrow everything else.
 
 ## Requeueing transient errors
-To keep a message that failed because of a transient error (e.g. a database is down), override `shouldRequeue` and return `true` for that error. The message is nacked with `requeue: true` and goes back to the queue. For other errors return `false`, or leave the default `nack.requeue`.
+To keep a message that failed because of a transient error (e.g. a database is down), set `nack.requeue: false`, override `shouldRequeue` and return `true` for that error. The message is nacked with `requeue: true` and goes back to the queue. Other failed messages are acked and dropped. By default `shouldRequeue` returns `nack.requeue`, so with `nack.requeue: true` and no override every failed message is requeued.
 
 ```typescript
 class ConsumerExample extends BaseConsumer {
@@ -155,10 +158,47 @@ const consumer = new ConsumerExample({
 
 Notes:
 - The message is redelivered immediately, and with `prefetch` it comes back to the same consumer. Wait for the cause to go away before handling the redelivered message, otherwise the consumer spins in a loop.
-- A quorum queue counts redeliveries in the `x-delivery-count` header. RabbitMQ 4.x drops the message after the queue's `delivery-limit` (20 by default).
+- A quorum queue counts redeliveries in the `x-delivery-count` header. RabbitMQ 4.x drops the message after the queue's `delivery-limit` (20 by default), or dead letters it if the queue has a dead letter exchange. To retry after a pause, see [Wait queue](#wait-queue).
 - Make `handleMessage` idempotent: a requeued message is processed again from the start.
-- If `shouldRequeue` throws, the consumer logs the error with type `amqp-hook-failed` and nacks the message with `nack.requeue`; `onMessageError` still runs.
+- If `shouldRequeue` throws, the consumer logs the error with type `amqp-hook-failed` and uses `nack.requeue`: nacks with requeue or acks; `onMessageError` still runs.
 - Errors thrown by `onMessageSuccess` and `onMessageError` are logged and do not affect ack/nack.
+
+### Wait queue
+Pass `requeue` in the consumer config to declare a wait queue for messages that exceeded the `delivery-limit`:
+
+```typescript
+const consumer = new ConsumerExample({
+  ...config,
+  nack: { allUpTo: false, requeue: false },
+  requeue: {
+    exchange: 'delay.ex',
+    exchangeType: 'topic',
+    routingKey: 'requeue.example',
+    queue: 'example.queue.dlq',
+    ttlMs: 5 * 60 * 1000,
+  },
+});
+```
+
+On every (re)connect, before the consumer queue, the consumer declares `exchange` and a quorum `queue` bound to it by `routingKey`. The wait queue has `x-message-ttl` = `ttlMs` and dead letters through the default exchange back to the consumer queue. The consumer queue does not consume from it.
+
+A queue's arguments cannot be changed after it is declared, so the dead letter exchange of the consumer queue is set by a RabbitMQ policy, not by the library:
+
+| Key | Value |
+| --- | --- |
+| `dead-letter-exchange` | `requeue.exchange` |
+| `dead-letter-routing-key` | `requeue.routingKey` |
+| `dead-letter-strategy` | `at-least-once` |
+| `overflow` | `reject-publish` |
+| `delivery-limit` | `20` |
+
+After `delivery-limit` redeliveries the broker moves the message to the wait queue; after `ttlMs` it comes back to the consumer queue with a fresh delivery count, and the broker adds the round to the `x-death` header. Rounds are not limited. Redeliveries within a round are immediate, so the pause of `ttlMs` starts only after the `delivery-limit` attempts.
+
+Anchor the policy pattern with `$` (e.g. `^example\.queue$`), otherwise it also matches the wait queue.
+
+`queue`, `exchangeType` and `ttlMs` cannot be changed once the queue and the exchange are declared: the broker rejects the setup with `PRECONDITION_FAILED` and the consumer does not start. Delete the wait queue first, or use a new name.
+
+Create the policy only after a consumer of a version that acks dropped messages is deployed: with an older version a dropped message is nacked with `requeue: false` and goes to the dead letter exchange too.
 
 ## Producer
 A producer can be used in two ways.
@@ -262,8 +302,8 @@ Tests use the built-in `node:test` runner and do not need a running RabbitMQ.
 2. After the pull request is merged, tag the merge commit and push the tag:
    ```bash
    git switch master && git pull --ff-only
-   git tag v1.6.0
-   git push origin v1.6.0
+   git tag v1.7.0
+   git push origin v1.7.0
    ```
 3. The `Publish to npm` workflow checks that the tag matches `package.json`, cleans `dist`, runs the tests and publishes the package.
 
