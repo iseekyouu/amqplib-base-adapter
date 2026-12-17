@@ -2,6 +2,7 @@ import {
   BaseConsumer,
   BaseConsumerConfig,
   Message,
+  Requeue,
 } from './base.consumer';
 
 import {
@@ -13,4 +14,6 @@ import Initializer from './initializer';
 
 export { BaseConsumer, BaseProducer, Initializer };
 
-export type { BaseConsumerConfig, BaseProducerConfig, Message };
+export type {
+  BaseConsumerConfig, BaseProducerConfig, Message, Requeue,
+};

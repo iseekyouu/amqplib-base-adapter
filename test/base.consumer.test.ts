@@ -39,6 +39,10 @@ class TestConsumer extends BaseConsumer {
 
   assertedQueues: { queue: string, options: any }[] = [];
 
+  assertedExchanges: { exchange: string, type: string }[] = [];
+
+  boundQueues: { queue: string, exchange: string, routingKey: string }[] = [];
+
   handled = 0;
 
   successHooks = 0;
@@ -63,9 +67,11 @@ class TestConsumer extends BaseConsumer {
 
   private readonly rawChannel = {
     assertQueue: async (queue: string, options: any) => { this.assertedQueues.push({ queue, options }); },
-    assertExchange: async () => undefined,
+    assertExchange: async (exchange: string, type: string) => { this.assertedExchanges.push({ exchange, type }); },
     prefetch: async (count: number) => { this.prefetchCount = count; },
-    bindQueue: async () => undefined,
+    bindQueue: async (queue: string, exchange: string, routingKey: string) => {
+      this.boundQueues.push({ queue, exchange, routingKey });
+    },
     consume: async (queue: string, callback: (message: ConsumeMessage | null) => void) => {
       this.consumeCallback = callback;
     },
@@ -145,14 +151,40 @@ test('nacks with default config and runs error hook when handler throws', async 
   assert.deepEqual(consumer.errorHooks, [error]);
 });
 
-test('nacks with configured nack options', async () => {
-  const consumer = new TestConsumer({ nack: { allUpTo: true, requeue: false } });
+test('nacks with configured allUpTo when requeue is on', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: true, requeue: true } });
   consumer.handler = async () => { throw new Error('bad message'); };
   const message = createMessage('{"id":1}');
 
   await consumer.onMessage(message);
 
-  assert.deepEqual(consumer.nacks, [{ message, allUpTo: true, requeue: false }]);
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: true, requeue: true }]);
+});
+
+test('acks and runs error hook when requeue is off', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
+  const error = new Error('bad message');
+  consumer.handler = async () => { throw error; };
+  const message = createMessage('{"id":1}');
+
+  await consumer.onMessage(message);
+
+  assert.deepEqual(consumer.acks, [message]);
+  assert.equal(consumer.nacks.length, 0);
+  assert.equal(consumer.successHooks, 0);
+  assert.deepEqual(consumer.errorHooks, [error]);
+});
+
+test('nacks with requeue when nack.requeue is on even if shouldRequeue returns false', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: true } });
+  consumer.handler = async () => { throw new Error('bad message'); };
+  consumer.shouldRequeueImpl = () => false;
+  const message = createMessage('{"id":1}');
+
+  await consumer.onMessage(message);
+
+  assert.equal(consumer.acks.length, 0);
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
 });
 
 test('nacks with requeue chosen by shouldRequeue for the failed message', async () => {
@@ -173,7 +205,7 @@ test('nacks with requeue chosen by shouldRequeue for the failed message', async 
   assert.deepEqual(consumer.errorHooks, [error]);
 });
 
-test('nacks once with configured requeue and runs error hook once when shouldRequeue throws', async () => {
+test('acks once and runs error hook once when shouldRequeue throws and requeue is off', async () => {
   const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
   const error = new Error('bad message');
   consumer.handler = async () => { throw error; };
@@ -182,7 +214,8 @@ test('nacks once with configured requeue and runs error hook once when shouldReq
 
   await assert.doesNotReject(consumer.onMessage(message));
 
-  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: false }]);
+  assert.deepEqual(consumer.acks, [message]);
+  assert.equal(consumer.nacks.length, 0);
   assert.deepEqual(consumer.errorHooks, [error]);
   assert.equal(consumer.hookErrors.length, 1);
 });
@@ -196,6 +229,30 @@ test('nacks invalid JSON without calling handler', async () => {
   assert.equal(consumer.handled, 0);
   assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
   assert.equal(consumer.errorHooks.length, 1);
+});
+
+test('acks invalid JSON when requeue is off', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: false } });
+  const message = createMessage('not json');
+
+  await consumer.onMessage(message);
+
+  assert.equal(consumer.handled, 0);
+  assert.deepEqual(consumer.acks, [message]);
+  assert.equal(consumer.nacks.length, 0);
+});
+
+test('nacks with requeue when shouldRequeue throws and nack.requeue is on', async () => {
+  const consumer = new TestConsumer({ nack: { allUpTo: false, requeue: true } });
+  consumer.handler = async () => { throw new Error('bad message'); };
+  consumer.shouldRequeueImpl = () => { throw new Error('hook failed'); };
+  const message = createMessage('{"id":1}');
+
+  await assert.doesNotReject(consumer.onMessage(message));
+
+  assert.equal(consumer.acks.length, 0);
+  assert.deepEqual(consumer.nacks, [{ message, allUpTo: false, requeue: true }]);
+  assert.equal(consumer.hookErrors.length, 1);
 });
 
 test('does not throw when error hook fails', async () => {
@@ -235,6 +292,40 @@ test('run sets up channel with prefetch 1 and only the consumer queue', async ()
 
   assert.equal(consumer.prefetchCount, 1);
   assert.deepEqual(consumer.assertedQueues.map(({ queue }) => queue), ['test.queue']);
+  assert.ok(consumer.consumeCallback);
+});
+
+test('run declares the requeue queue before the consumer queue', async () => {
+  const consumer = new TestConsumer({
+    requeue: {
+      exchange: 'delay.ex',
+      exchangeType: 'topic',
+      routingKey: 'requeue.test',
+      queue: 'test.queue.dlq',
+      ttlMs: 300000,
+    },
+  });
+
+  await consumer.run();
+
+  assert.deepEqual(consumer.assertedQueues, [
+    {
+      queue: 'test.queue.dlq',
+      options: {
+        durable: true,
+        messageTtl: 300000,
+        deadLetterExchange: '',
+        deadLetterRoutingKey: 'test.queue',
+        arguments: { 'x-queue-type': 'quorum' },
+      },
+    },
+    {
+      queue: 'test.queue',
+      options: { arguments: { durable: true, 'x-queue-type': 'quorum' } },
+    },
+  ]);
+  assert.deepEqual(consumer.assertedExchanges[0], { exchange: 'delay.ex', type: 'topic' });
+  assert.deepEqual(consumer.boundQueues[0], { queue: 'test.queue.dlq', exchange: 'delay.ex', routingKey: 'requeue.test' });
   assert.ok(consumer.consumeCallback);
 });
 
