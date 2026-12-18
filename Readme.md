@@ -132,7 +132,7 @@ void consumerExample.run();
 
 The default `nack` config is `{ allUpTo: false, requeue: true }`: a failed message goes back to the queue and is redelivered immediately. Pass `requeue: false` to drop failed messages.
 
-A dropped message is acked, not nacked with `requeue: false`, so it never reaches the queue's dead letter exchange. The dead letter exchange gets only messages that exceed the quorum queue's `delivery-limit`, see [Requeueing transient errors](#requeueing-transient-errors).
+A dropped message is acked, not nacked with `requeue: false`, so it never reaches the queue's dead letter exchange.
 
 Do not catch errors in `handleMessage` only to log them: the message is then acked and lost. The consumer already logs every failed message. Catch a specific error only when you deliberately want to ack and skip the message, and rethrow everything else.
 
@@ -157,48 +157,21 @@ const consumer = new ConsumerExample({
 ```
 
 Notes:
-- The message is redelivered immediately, and with `prefetch` it comes back to the same consumer. Wait for the cause to go away before handling the redelivered message, otherwise the consumer spins in a loop.
-- A quorum queue counts redeliveries in the `x-delivery-count` header. RabbitMQ 4.x drops the message after the queue's `delivery-limit` (20 by default), or dead letters it if the queue has a dead letter exchange. To retry after a pause, see [Wait queue](#wait-queue).
+- The message is redelivered immediately, and with `prefetch` it comes back to the same consumer. To retry after a pause, see [Pause between retries](#pause-between-retries).
+- Since RabbitMQ 4.3 a quorum queue does not count `basic.nack` in `x-delivery-count`, so `delivery-limit` does not stop a requeued message: it is redelivered until `shouldRequeue` returns `false`.
 - Make `handleMessage` idempotent: a requeued message is processed again from the start.
 - If `shouldRequeue` throws, the consumer logs the error with type `amqp-hook-failed` and uses `nack.requeue`: nacks with requeue or acks; `onMessageError` still runs.
 - Errors thrown by `onMessageSuccess` and `onMessageError` are logged and do not affect ack/nack.
 
-### Wait queue
-Pass `requeue` in the consumer config to declare a wait queue for messages that exceeded the `delivery-limit`:
-
-```typescript
-const consumer = new ConsumerExample({
-  ...config,
-  nack: { allUpTo: false, requeue: false },
-  requeue: {
-    exchange: 'delay.ex',
-    exchangeType: 'topic',
-    routingKey: 'requeue.example',
-    queue: 'example.queue.dlq',
-    ttlMs: 5 * 60 * 1000,
-  },
-});
-```
-
-On every (re)connect, before the consumer queue, the consumer declares `exchange` and a quorum `queue` bound to it by `routingKey`. The wait queue has `x-message-ttl` = `ttlMs` and dead letters through the default exchange back to the consumer queue. The consumer queue does not consume from it.
-
-A queue's arguments cannot be changed after it is declared, so the dead letter exchange of the consumer queue is set by a RabbitMQ policy, not by the library:
+### Pause between retries
+On RabbitMQ 4.3.1 and later, set the quorum queue's [delayed retry](https://www.rabbitmq.com/docs/quorum-queues#delayed-retry) with a policy:
 
 | Key | Value |
 | --- | --- |
-| `dead-letter-exchange` | `requeue.exchange` |
-| `dead-letter-routing-key` | `requeue.routingKey` |
-| `dead-letter-strategy` | `at-least-once` |
-| `overflow` | `reject-publish` |
-| `delivery-limit` | `20` |
+| `delayed-retry-type` | `returned` |
+| `delayed-retry-min` | pause in milliseconds |
 
-After `delivery-limit` redeliveries the broker moves the message to the wait queue; after `ttlMs` it comes back to the consumer queue with a fresh delivery count, and the broker adds the round to the `x-death` header. Rounds are not limited. Redeliveries within a round are immediate, so the pause of `ttlMs` starts only after the `delivery-limit` attempts.
-
-Anchor the policy pattern with `$` (e.g. `^example\.queue$`), otherwise it also matches the wait queue.
-
-`queue`, `exchangeType` and `ttlMs` cannot be changed once the queue and the exchange are declared: the broker rejects the setup with `PRECONDITION_FAILED` and the consumer does not start. Delete the wait queue first, or use a new name.
-
-Create the policy only after a consumer of a version that acks dropped messages is deployed: with an older version a dropped message is nacked with `requeue: false` and goes to the dead letter exchange too.
+Every nacked message then waits `delayed-retry-min` before redelivery; other messages are delivered meanwhile. Use a policy, not `x-delayed-retry-*` queue arguments: the broker rejects a redeclare of an existing queue with new arguments (`PRECONDITION_FAILED`), and the consumer does not start.
 
 ## Producer
 A producer can be used in two ways.

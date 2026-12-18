@@ -39,10 +39,6 @@ class TestConsumer extends BaseConsumer {
 
   assertedQueues: { queue: string, options: any }[] = [];
 
-  assertedExchanges: { exchange: string, type: string }[] = [];
-
-  boundQueues: { queue: string, exchange: string, routingKey: string }[] = [];
-
   handled = 0;
 
   successHooks = 0;
@@ -67,11 +63,9 @@ class TestConsumer extends BaseConsumer {
 
   private readonly rawChannel = {
     assertQueue: async (queue: string, options: any) => { this.assertedQueues.push({ queue, options }); },
-    assertExchange: async (exchange: string, type: string) => { this.assertedExchanges.push({ exchange, type }); },
+    assertExchange: async () => undefined,
     prefetch: async (count: number) => { this.prefetchCount = count; },
-    bindQueue: async (queue: string, exchange: string, routingKey: string) => {
-      this.boundQueues.push({ queue, exchange, routingKey });
-    },
+    bindQueue: async () => undefined,
     consume: async (queue: string, callback: (message: ConsumeMessage | null) => void) => {
       this.consumeCallback = callback;
     },
@@ -280,40 +274,6 @@ test('run sets up channel with prefetch 1 and only the consumer queue', async ()
 
   assert.equal(consumer.prefetchCount, 1);
   assert.deepEqual(consumer.assertedQueues.map(({ queue }) => queue), ['test.queue']);
-  assert.ok(consumer.consumeCallback);
-});
-
-test('run declares the requeue queue before the consumer queue', async () => {
-  const consumer = new TestConsumer({
-    requeue: {
-      exchange: 'delay.ex',
-      exchangeType: 'topic',
-      routingKey: 'requeue.test',
-      queue: 'test.queue.dlq',
-      ttlMs: 300000,
-    },
-  });
-
-  await consumer.run();
-
-  assert.deepEqual(consumer.assertedQueues, [
-    {
-      queue: 'test.queue.dlq',
-      options: {
-        durable: true,
-        messageTtl: 300000,
-        deadLetterExchange: '',
-        deadLetterRoutingKey: 'test.queue',
-        arguments: { 'x-queue-type': 'quorum' },
-      },
-    },
-    {
-      queue: 'test.queue',
-      options: { arguments: { durable: true, 'x-queue-type': 'quorum' } },
-    },
-  ]);
-  assert.deepEqual(consumer.assertedExchanges[0], { exchange: 'delay.ex', type: 'topic' });
-  assert.deepEqual(consumer.boundQueues[0], { queue: 'test.queue.dlq', exchange: 'delay.ex', routingKey: 'requeue.test' });
   assert.ok(consumer.consumeCallback);
 });
 
