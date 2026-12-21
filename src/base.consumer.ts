@@ -7,14 +7,6 @@ type Nack = {
   requeue: boolean,
 }
 
-type Requeue = {
-  exchange: string,
-  exchangeType: string,
-  routingKey: string,
-  queue: string,
-  ttlMs: number,
-}
-
 interface BaseConsumerConfig extends ConnectorConfig {
   queue: string,
   exchange: string,
@@ -22,7 +14,6 @@ interface BaseConsumerConfig extends ConnectorConfig {
   routingKey: string,
   prefetch: number
   nack?: Nack,
-  requeue?: Requeue,
 }
 
 abstract class BaseConsumer extends Connector {
@@ -38,8 +29,6 @@ abstract class BaseConsumer extends Connector {
 
   public nack: Nack;
 
-  private readonly requeue?: Requeue;
-
   constructor(config: BaseConsumerConfig) {
     super(config);
     this.queue = config.queue;
@@ -51,7 +40,6 @@ abstract class BaseConsumer extends Connector {
       allUpTo: false,
       requeue: true,
     };
-    this.requeue = config.requeue;
   }
 
   async run(): Promise<void> {
@@ -61,45 +49,25 @@ abstract class BaseConsumer extends Connector {
       process.exit(1);
     }
 
-    await this.channel.addSetup(async (ch: Channel) => {
-      if (this.requeue) {
-        await this.assertRequeueQueue(ch, this.requeue);
-      }
-
-      return Promise.all([
-        ch.assertQueue(this.queue, {
-          arguments: {
-            durable: true,
-            'x-queue-type': 'quorum',
-          },
-        }),
-        ch.assertExchange(this.exchange, this.exchangeType, { durable: true }),
-        ch.prefetch(this.prefetch ? 1 : 0),
-        ch.bindQueue(
-          this.queue,
-          this.exchange,
-          this.routingKey,
-        ),
-        ch.consume(
-          this.queue,
-          (message) => { void this.onMessage(message); },
-        ),
-      ]);
-    });
-  }
-
-  private async assertRequeueQueue(ch: Channel, requeue: Requeue): Promise<void> {
-    await ch.assertExchange(requeue.exchange, requeue.exchangeType, { durable: true });
-
-    await ch.assertQueue(requeue.queue, {
-      durable: true,
-      messageTtl: requeue.ttlMs,
-      deadLetterExchange: '',
-      deadLetterRoutingKey: this.queue,
-      arguments: { 'x-queue-type': 'quorum' },
-    });
-
-    await ch.bindQueue(requeue.queue, requeue.exchange, requeue.routingKey);
+    await this.channel.addSetup(async (ch: Channel) => Promise.all([
+      ch.assertQueue(this.queue, {
+        arguments: {
+          durable: true,
+          'x-queue-type': 'quorum',
+        },
+      }),
+      ch.assertExchange(this.exchange, this.exchangeType, { durable: true }),
+      ch.prefetch(this.prefetch ? 1 : 0),
+      ch.bindQueue(
+        this.queue,
+        this.exchange,
+        this.routingKey,
+      ),
+      ch.consume(
+        this.queue,
+        (message) => { void this.onMessage(message); },
+      ),
+    ]));
   }
 
   async onMessageSuccess(message: ConsumeMessage): Promise<void> {
@@ -187,4 +155,4 @@ abstract class BaseConsumer extends Connector {
 
 export { BaseConsumer };
 
-export type { BaseConsumerConfig, ConsumeMessage as Message, Requeue };
+export type { BaseConsumerConfig, ConsumeMessage as Message };
